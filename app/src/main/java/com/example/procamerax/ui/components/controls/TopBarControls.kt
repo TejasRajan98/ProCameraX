@@ -416,9 +416,15 @@ fun TopBarControls(
                     "30 FPS" to FpsMode.FPS_30,
                     "60 FPS" to FpsMode.FPS_60
                 )
+                val effectiveHdr = uiState.isVideoHdrEnabled && uiState.isVideoHdrSupported != false
+                val is60FpsSupported = if (effectiveHdr) {
+                    uiState.isVideoHdr60FpsSupported != false
+                } else {
+                    uiState.isVideoSdr60FpsSupported != false
+                }
                 fpsModes.forEach { (label, fps) ->
                     val is60Fps = fps == FpsMode.FPS_60
-                    val isDisabled = is60Fps && uiState.isVideoHdrEnabled
+                    val isDisabled = is60Fps && !is60FpsSupported
                     Text(
                         text = label,
                         color = if (uiState.videoFps == fps) {
@@ -462,21 +468,33 @@ fun TopBarControls(
                     )
                 }
 
+                val isHdrUnsupported = uiState.isVideoHdrSupported == false
+                val isHdrActive = uiState.isVideoHdrEnabled && !isHdrUnsupported
                 Surface(
-                    color = if (uiState.isVideoHdrEnabled) {
+                    color = if (isHdrActive) {
                         Color.Yellow.copy(alpha = 0.22f)
                     } else {
                         Color.DarkGray.copy(alpha = 0.55f)
                     },
                     shape = CircleShape,
-                    modifier = Modifier.clickable {
+                    modifier = Modifier.clickable(enabled = !isHdrUnsupported) {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onToggleVideoHdr()
                     }
                 ) {
+                    val contentColor = when {
+                        isHdrUnsupported -> Color.White.copy(alpha = 0.35f)
+                        isHdrActive -> Color.Yellow
+                        else -> Color.White
+                    }
+                    val label = when {
+                        isHdrUnsupported -> "HDR N/A"
+                        isHdrActive -> "HDR 10-BIT"
+                        else -> "HDR OFF"
+                    }
                     Text(
-                        text = if (uiState.isVideoHdrEnabled) "HDR 10-BIT" else "HDR OFF",
-                        color = if (uiState.isVideoHdrEnabled) Color.Yellow else Color.White,
+                        text = label,
+                        color = contentColor,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.labelSmall
                     )

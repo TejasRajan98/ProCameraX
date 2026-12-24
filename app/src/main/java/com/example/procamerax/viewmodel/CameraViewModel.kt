@@ -102,6 +102,9 @@ data class CameraUiState(
     val videoQuality: Quality = Quality.FHD,
     val videoFps: FpsMode = FpsMode.AUTO,
     val isVideoHdrEnabled: Boolean = false,
+    val isVideoHdrSupported: Boolean? = null,
+    val isVideoSdr60FpsSupported: Boolean? = null,
+    val isVideoHdr60FpsSupported: Boolean? = null,
     val isAutoNightModeEnabled: Boolean = true,
     val isNightModeActive: Boolean = false,
     val photoCaptureProgress: Int? = null,
@@ -148,13 +151,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     )
     private val initialAutoNightModeEnabled: Boolean =
         prefs?.getBoolean(KEY_AUTO_NIGHT_MODE, true) ?: true
+    private val initialVideoQuality: Quality = loadVideoQuality()
+    private val initialVideoFps: FpsMode = loadVideoFps()
+    private val initialVideoStabilizationEnabled: Boolean =
+        prefs?.getBoolean(KEY_VIDEO_STABILIZATION, true) ?: true
+    private val initialVideoHdrEnabled: Boolean =
+        prefs?.getBoolean(KEY_VIDEO_HDR, false) ?: false
+    private val initialAudioEnabled: Boolean =
+        prefs?.getBoolean(KEY_VIDEO_AUDIO_ENABLED, true) ?: true
 
     private val _uiState = MutableStateFlow(
         CameraUiState(
             isAutoNightModeEnabled = initialAutoNightModeEnabled,
             photoFlashMode = initialBackFlashMode,
             backPhotoFlashMode = initialBackFlashMode,
-            frontPhotoFlashMode = initialFrontFlashMode
+            frontPhotoFlashMode = initialFrontFlashMode,
+            videoQuality = initialVideoQuality,
+            videoFps = initialVideoFps,
+            isVideoStabilizationEnabled = initialVideoStabilizationEnabled,
+            isVideoHdrEnabled = initialVideoHdrEnabled,
+            isAudioEnabled = initialAudioEnabled
         )
     )
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
@@ -176,6 +192,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             ImageCapture.FLASH_MODE_OFF -> saved
             else -> defaultMode
         }
+    }
+
+    private fun loadVideoQuality(): Quality {
+        return when (prefs?.getString(KEY_VIDEO_QUALITY, null)) {
+            VIDEO_QUALITY_SD -> Quality.SD
+            VIDEO_QUALITY_HD -> Quality.HD
+            VIDEO_QUALITY_FHD -> Quality.FHD
+            VIDEO_QUALITY_UHD -> Quality.UHD
+            else -> Quality.FHD
+        }
+    }
+
+    private fun videoQualityToKey(quality: Quality): String {
+        return when (quality) {
+            Quality.SD -> VIDEO_QUALITY_SD
+            Quality.HD -> VIDEO_QUALITY_HD
+            Quality.UHD -> VIDEO_QUALITY_UHD
+            else -> VIDEO_QUALITY_FHD
+        }
+    }
+
+    private fun loadVideoFps(): FpsMode {
+        val saved = prefs?.getString(KEY_VIDEO_FPS, null) ?: return FpsMode.AUTO
+        return FpsMode.entries.find { it.name == saved } ?: FpsMode.AUTO
     }
 
     fun setImageCapture(capture: ImageCapture?) {
@@ -273,6 +313,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 photoFlashMode = newFlashMode,
                 zoomLevel = 1f,
                 exposureCompensationIndex = 0,
+                isVideoHdrSupported = null,
+                isVideoSdr60FpsSupported = null,
+                isVideoHdr60FpsSupported = null,
                 isNightModeActive = current.cameraMode == CameraMode.NIGHT,
                 cameraSceneLux = null,
                 ambientLuxAtNightActivation = null,
@@ -322,34 +365,113 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleVideoStabilization() {
-        _uiState.update { it.copy(isVideoStabilizationEnabled = !it.isVideoStabilizationEnabled) }
+        _uiState.update { current ->
+            val nextEnabled = !current.isVideoStabilizationEnabled
+            prefs?.edit()?.putBoolean(KEY_VIDEO_STABILIZATION, nextEnabled)?.apply()
+            current.copy(isVideoStabilizationEnabled = nextEnabled)
+        }
     }
 
     fun setVideoQuality(quality: Quality) {
         if (uiState.value.isRecording) return
-        _uiState.update { it.copy(videoQuality = quality) }
+        _uiState.update { current ->
+            if (current.videoQuality == quality) {
+                current
+            } else {
+                prefs?.edit()?.putString(KEY_VIDEO_QUALITY, videoQualityToKey(quality))?.apply()
+                current.copy(videoQuality = quality)
+            }
+        }
+    }
+
+    fun updateVideoCapabilities(
+        isHdrSupported: Boolean,
+        isSdr60FpsSupported: Boolean,
+        isHdr60FpsSupported: Boolean
+    ) {
+        _uiState.update { current ->
+            val effectiveHdr = current.isVideoHdrEnabled && isHdrSupported
+            val canUse60Fps = if (effectiveHdr) isHdr60FpsSupported else isSdr60FpsSupported
+            val nextFps = if (current.videoFps == FpsMode.FPS_60 && !canUse60Fps) {
+                FpsMode.AUTO
+            } else {
+                current.videoFps
+            }
+            current.copy(
+                isVideoHdrSupported = isHdrSupported,
+                isVideoSdr60FpsSupported = isSdr60FpsSupported,
+                isVideoHdr60FpsSupported = isHdr60FpsSupported,
+                videoFps = nextFps
+            )
+        }
     }
 
     fun setVideoFps(fps: FpsMode) {
         if (uiState.value.isRecording) return
         _uiState.update { current ->
-            val isHdrEnabled = if (fps == FpsMode.FPS_60) false else current.isVideoHdrEnabled
-            current.copy(videoFps = fps, isVideoHdrEnabled = isHdrEnabled)
+            val updated = if (fps != FpsMode.FPS_60) {
+                current.copy(videoFps = fps)
+            } else {
+                val effectiveHdr = current.isVideoHdrEnabled && current.isVideoHdrSupported != false
+                when {
+                    effectiveHdr && current.isVideoHdr60FpsSupported == true -> {
+                        current.copy(videoFps = FpsMode.FPS_60)
+                    }
+                    effectiveHdr && current.isVideoHdr60FpsSupported == false -> {
+                        if (current.isVideoSdr60FpsSupported != false) {
+                            current.copy(videoFps = FpsMode.FPS_60, isVideoHdrEnabled = false)
+                        } else {
+                            current
+                        }
+                    }
+                    effectiveHdr -> {
+                        current.copy(videoFps = FpsMode.FPS_60, isVideoHdrEnabled = false)
+                    }
+                    current.isVideoSdr60FpsSupported == false -> current
+                    else -> current.copy(videoFps = FpsMode.FPS_60)
+                }
+            }
+            if (updated.videoFps != current.videoFps || updated.isVideoHdrEnabled != current.isVideoHdrEnabled) {
+                prefs?.edit()
+                    ?.putString(KEY_VIDEO_FPS, updated.videoFps.name)
+                    ?.putBoolean(KEY_VIDEO_HDR, updated.isVideoHdrEnabled)
+                    ?.apply()
+            }
+            updated
         }
     }
 
     fun toggleVideoHdr() {
         if (uiState.value.isRecording) return
         _uiState.update { current ->
+            if (!current.isVideoHdrEnabled && current.isVideoHdrSupported == false) {
+                return@update current
+            }
             val nextHdr = !current.isVideoHdrEnabled
-            val nextFps = if (nextHdr && current.videoFps == FpsMode.FPS_60) FpsMode.AUTO else current.videoFps
+            val nextFps = if (
+                nextHdr &&
+                current.videoFps == FpsMode.FPS_60 &&
+                current.isVideoHdr60FpsSupported != true
+            ) {
+                FpsMode.AUTO
+            } else {
+                current.videoFps
+            }
+            prefs?.edit()
+                ?.putBoolean(KEY_VIDEO_HDR, nextHdr)
+                ?.putString(KEY_VIDEO_FPS, nextFps.name)
+                ?.apply()
             current.copy(isVideoHdrEnabled = nextHdr, videoFps = nextFps)
         }
     }
 
     fun toggleAudioEnabled() {
         if (uiState.value.isRecording) return
-        _uiState.update { it.copy(isAudioEnabled = !it.isAudioEnabled) }
+        _uiState.update { current ->
+            val nextEnabled = !current.isAudioEnabled
+            prefs?.edit()?.putBoolean(KEY_VIDEO_AUDIO_ENABLED, nextEnabled)?.apply()
+            current.copy(isAudioEnabled = nextEnabled)
+        }
     }
 
     fun toggleAutoNightMode() {
@@ -826,6 +948,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         internal const val KEY_BACK_FLASH_MODE = "pref_back_photo_flash_mode"
         internal const val KEY_FRONT_FLASH_MODE = "pref_front_photo_flash_mode"
         internal const val KEY_AUTO_NIGHT_MODE = "pref_auto_night_mode"
+        internal const val KEY_VIDEO_QUALITY = "pref_video_quality"
+        internal const val KEY_VIDEO_FPS = "pref_video_fps"
+        internal const val KEY_VIDEO_STABILIZATION = "pref_video_stabilization"
+        internal const val KEY_VIDEO_HDR = "pref_video_hdr"
+        internal const val KEY_VIDEO_AUDIO_ENABLED = "pref_video_audio_enabled"
+        private const val VIDEO_QUALITY_SD = "SD"
+        private const val VIDEO_QUALITY_HD = "HD"
+        private const val VIDEO_QUALITY_FHD = "FHD"
+        private const val VIDEO_QUALITY_UHD = "UHD"
         internal const val FRONT_AUTO_FLASH_LUX_THRESHOLD = 20.0f
         internal const val SCENE_LUX_ENTER_THRESHOLD = 45.0f
         internal const val SCENE_LUX_EXIT_THRESHOLD = 80.0f

@@ -36,7 +36,9 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
+import androidx.camera.core.SessionConfig
 import androidx.camera.core.ZoomState
+import androidx.camera.core.featuregroup.GroupableFeature
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.extensions.ExtensionMode
@@ -168,6 +170,7 @@ fun CameraScreen(
     var activeAutoExtensionSubMode by remember { mutableStateOf<Int?>(null) }
     var extensionsManagerRef by remember { mutableStateOf<ExtensionsManager?>(null) }
     var isUltraHdrActive by remember { mutableStateOf(false) }
+    val failedVideo60FpsKeys = remember { mutableSetOf<VideoFpsProbeKey>() }
     val activeBindToken = remember { java.util.concurrent.atomic.AtomicInteger(0) }
 
     DisposableEffect(cameraInfo) {
@@ -226,23 +229,10 @@ fun CameraScreen(
     }
 
     // Dynamic HDR Window Color Mode
-    LaunchedEffect(uiState.cameraMode, uiState.isVideoHdrEnabled, uiState.lensFacing, activity) {
-        val isHdrActive = if (uiState.cameraMode == CameraMode.VIDEO && uiState.isVideoHdrEnabled) {
-            try {
-                val cameraProvider = context.getCameraProvider()
-                val cameraSelector = CameraSelector.Builder()
-                    .requireLensFacing(uiState.lensFacing)
-                    .build()
-                val localCameraInfo = cameraProvider.getCameraInfo(cameraSelector)
-                localCameraInfo.querySupportedDynamicRanges(
-                    setOf(DynamicRange.SDR, DynamicRange.HLG_10_BIT)
-                ).contains(DynamicRange.HLG_10_BIT)
-            } catch (_: Exception) {
-                false
-            }
-        } else {
-            false
-        }
+    LaunchedEffect(uiState.cameraMode, uiState.isVideoHdrEnabled, uiState.isVideoHdrSupported, activity) {
+        val isHdrActive = uiState.cameraMode == CameraMode.VIDEO &&
+            uiState.isVideoHdrEnabled &&
+            uiState.isVideoHdrSupported == true
 
         activity?.window?.let { window ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -559,21 +549,6 @@ fun CameraScreen(
             baseCameraSelector
         }
 
-        val isHlg10Supported = try {
-            val localCameraInfo = cameraProvider.getCameraInfo(cameraSelector)
-            localCameraInfo.querySupportedDynamicRanges(
-                setOf(DynamicRange.SDR, DynamicRange.HLG_10_BIT)
-            ).contains(DynamicRange.HLG_10_BIT)
-        } catch (_: Exception) {
-            false
-        }
-
-        val dynamicRange = if (uiState.cameraMode == CameraMode.VIDEO && uiState.isVideoHdrEnabled && isHlg10Supported) {
-            DynamicRange.HLG_10_BIT
-        } else {
-            DynamicRange.SDR
-        }
-
         val resolutionSelector = ResolutionSelector.Builder()
             .setAspectRatioStrategy(
                 AspectRatioStrategy(
@@ -582,6 +557,30 @@ fun CameraScreen(
                 )
             )
             .build()
+
+        val localVideoCameraInfo = if (uiState.cameraMode == CameraMode.VIDEO) {
+            runCatching { cameraProvider.getCameraInfo(cameraSelector) }.getOrNull()
+        } else {
+            null
+        }
+
+        val isHlg10Supported = if (localVideoCameraInfo != null) {
+            supportsVideoDynamicRange(
+                cameraInfo = localVideoCameraInfo,
+                dynamicRange = DynamicRange.HLG_10_BIT,
+                resolutionSelector = resolutionSelector,
+                quality = uiState.videoQuality,
+                isStabilizationEnabled = uiState.isVideoStabilizationEnabled
+            )
+        } else {
+            false
+        }
+
+        val dynamicRange = if (uiState.cameraMode == CameraMode.VIDEO && uiState.isVideoHdrEnabled && isHlg10Supported) {
+            DynamicRange.HLG_10_BIT
+        } else {
+            DynamicRange.SDR
+        }
 
         // Enable preview stabilization only in VIDEO mode so 3-stream Pro mode (Preview + ImageCapture + ImageAnalysis)
         // does not hit CameraX's 2-stream preview-stabilization surface combination limit on Pixel devices.
@@ -635,14 +634,6 @@ fun CameraScreen(
                     }
                 }
             )
-        }
-
-        if (uiState.cameraMode == CameraMode.VIDEO && uiState.videoFps != FpsMode.AUTO) {
-            uiState.videoFps.value?.let { fps ->
-                val fpsRange = Range(fps, fps)
-                Camera2Interop.Extender(previewBuilder)
-                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-            }
         }
 
         val preview = previewBuilder.build().also {
@@ -815,6 +806,48 @@ fun CameraScreen(
             } else {
                 boundExtensionMode = null
                 isUltraHdrActive = false
+
+                val sdr60ProbeKey = VideoFpsProbeKey(
+                    lensFacing = uiState.lensFacing,
+                    quality = uiState.videoQuality,
+                    aspectRatio = uiState.aspectRatioMode.cameraXAspectRatio,
+                    isStabilizationEnabled = uiState.isVideoStabilizationEnabled,
+                    isHdr = false
+                )
+                val hdr60ProbeKey = sdr60ProbeKey.copy(isHdr = true)
+
+                var isSdr60Supported = localVideoCameraInfo != null &&
+                    sdr60ProbeKey !in failedVideo60FpsKeys &&
+                    supportsFixedVideoFps(
+                        cameraInfo = localVideoCameraInfo,
+                        dynamicRange = DynamicRange.SDR,
+                        resolutionSelector = resolutionSelector,
+                        quality = uiState.videoQuality,
+                        isStabilizationEnabled = uiState.isVideoStabilizationEnabled,
+                        targetFps = 60
+                    )
+                var isHdr60Supported = localVideoCameraInfo != null &&
+                    isHlg10Supported &&
+                    hdr60ProbeKey !in failedVideo60FpsKeys &&
+                    supportsFixedVideoFps(
+                        cameraInfo = localVideoCameraInfo,
+                        dynamicRange = DynamicRange.HLG_10_BIT,
+                        resolutionSelector = resolutionSelector,
+                        quality = uiState.videoQuality,
+                        isStabilizationEnabled = uiState.isVideoStabilizationEnabled,
+                        targetFps = 60
+                    )
+                val is30Supported = localVideoCameraInfo != null &&
+                    uiState.videoFps == FpsMode.FPS_30 &&
+                    supportsFixedVideoFps(
+                        cameraInfo = localVideoCameraInfo,
+                        dynamicRange = dynamicRange,
+                        resolutionSelector = resolutionSelector,
+                        quality = uiState.videoQuality,
+                        isStabilizationEnabled = uiState.isVideoStabilizationEnabled,
+                        targetFps = 30
+                    )
+
                 val recorder = Recorder.Builder()
                     .setQualitySelector(
                         QualitySelector.from(
@@ -823,27 +856,74 @@ fun CameraScreen(
                         )
                     )
                     .build()
-                val videoCaptureBuilder = VideoCapture.Builder<Recorder>(recorder)
+                val videoCapture = VideoCapture.Builder<Recorder>(recorder)
                     .setVideoStabilizationEnabled(uiState.isVideoStabilizationEnabled)
                     .setDynamicRange(dynamicRange)
+                    .build()
 
-                if (uiState.videoFps != FpsMode.AUTO) {
-                    uiState.videoFps.value?.let { fps ->
-                        val fpsRange = Range(fps, fps)
-                        Camera2Interop.Extender(videoCaptureBuilder)
-                            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                val targetFpsRange = when (uiState.videoFps) {
+                    FpsMode.FPS_60 -> {
+                        val canUse60 = if (dynamicRange == DynamicRange.HLG_10_BIT) {
+                            isHdr60Supported
+                        } else {
+                            isSdr60Supported
+                        }
+                        if (canUse60) Range(60, 60) else null
+                    }
+                    FpsMode.FPS_30 -> if (is30Supported) Range(30, 30) else null
+                    FpsMode.AUTO -> null
+                }
+
+                val videoSessionConfig = if (targetFpsRange != null) {
+                    SessionConfig(
+                        useCases = listOf(preview, videoCapture),
+                        frameRateRange = targetFpsRange
+                    )
+                } else {
+                    SessionConfig(useCases = listOf(preview, videoCapture))
+                }
+
+                val camera = try {
+                    cameraProvider.bindToLifecycle(
+                        lifecycleOwner,
+                        cameraSelector,
+                        videoSessionConfig
+                    )
+                } catch (bindError: Exception) {
+                    if (targetFpsRange != null) {
+                        Log.w(
+                            "CameraScreen",
+                            "Failed to bind video session at $targetFpsRange with $dynamicRange, falling back to AUTO FPS",
+                            bindError
+                        )
+                        if (targetFpsRange.upper == 60) {
+                            if (dynamicRange == DynamicRange.HLG_10_BIT) {
+                                failedVideo60FpsKeys.add(hdr60ProbeKey)
+                                isHdr60Supported = false
+                            } else {
+                                failedVideo60FpsKeys.add(sdr60ProbeKey)
+                                isSdr60Supported = false
+                            }
+                        }
+                        cameraProvider.unbindAll()
+                        cameraProvider.bindToLifecycle(
+                            lifecycleOwner,
+                            cameraSelector,
+                            SessionConfig(useCases = listOf(preview, videoCapture))
+                        )
+                    } else {
+                        throw bindError
                     }
                 }
 
-                val videoCapture = videoCaptureBuilder.build()
+                viewModel.updateVideoCapabilities(
+                    isHdrSupported = isHlg10Supported,
+                    isSdr60FpsSupported = isSdr60Supported,
+                    isHdr60FpsSupported = isHdr60Supported
+                )
+
                 videoCaptureUseCase = videoCapture
                 viewModel.setVideoCapture(videoCapture)
-                val camera = cameraProvider.bindToLifecycle(
-                    lifecycleOwner,
-                    cameraSelector,
-                    preview,
-                    videoCapture
-                )
                 cameraControl = camera.cameraControl
                 cameraInfo = camera.cameraInfo
                 val zoomBounds = camera.cameraInfo.zoomState.value
@@ -1245,6 +1325,126 @@ fun CameraScreen(
             onSwitchLens = { viewModel.toggleLens() },
             onSelectMode = { viewModel.setCameraMode(it) }
         )
+    }
+}
+
+private data class VideoFpsProbeKey(
+    val lensFacing: Int,
+    val quality: Quality,
+    val aspectRatio: Int,
+    val isStabilizationEnabled: Boolean,
+    val isHdr: Boolean
+)
+
+private fun buildVideoProbeUseCases(
+    dynamicRange: DynamicRange,
+    resolutionSelector: ResolutionSelector,
+    quality: Quality,
+    isStabilizationEnabled: Boolean
+): Pair<Preview, VideoCapture<Recorder>> {
+    val preview = Preview.Builder()
+        .setResolutionSelector(resolutionSelector)
+        .setPreviewStabilizationEnabled(isStabilizationEnabled)
+        .setDynamicRange(dynamicRange)
+        .build()
+    val recorder = Recorder.Builder()
+        .setQualitySelector(
+            QualitySelector.from(
+                quality,
+                FallbackStrategy.higherQualityOrLowerThan(Quality.SD)
+            )
+        )
+        .build()
+    val videoCapture = VideoCapture.Builder(recorder)
+        .setVideoStabilizationEnabled(isStabilizationEnabled)
+        .setDynamicRange(dynamicRange)
+        .build()
+    return preview to videoCapture
+}
+
+private fun supportsVideoDynamicRange(
+    cameraInfo: CameraInfo,
+    dynamicRange: DynamicRange,
+    resolutionSelector: ResolutionSelector,
+    quality: Quality,
+    isStabilizationEnabled: Boolean
+): Boolean {
+    return try {
+        val supportedDynamicRanges = cameraInfo.querySupportedDynamicRanges(
+            setOf(DynamicRange.SDR, dynamicRange)
+        )
+        if (!supportedDynamicRanges.contains(dynamicRange)) {
+            return false
+        }
+        val (probePreview, probeVideoCapture) = buildVideoProbeUseCases(
+            dynamicRange = dynamicRange,
+            resolutionSelector = resolutionSelector,
+            quality = quality,
+            isStabilizationEnabled = isStabilizationEnabled
+        )
+        cameraInfo.isSessionConfigSupported(
+            SessionConfig(useCases = listOf(probePreview, probeVideoCapture))
+        )
+    } catch (e: Exception) {
+        Log.w("CameraScreen", "Failed to probe dynamic range $dynamicRange support", e)
+        false
+    }
+}
+
+private fun supportsFixedVideoFps(
+    cameraInfo: CameraInfo,
+    dynamicRange: DynamicRange,
+    resolutionSelector: ResolutionSelector,
+    quality: Quality,
+    isStabilizationEnabled: Boolean,
+    targetFps: Int
+): Boolean {
+    val targetRange = Range(targetFps, targetFps)
+    return try {
+        val (probePreview, probeVideoCapture) = buildVideoProbeUseCases(
+            dynamicRange = dynamicRange,
+            resolutionSelector = resolutionSelector,
+            quality = quality,
+            isStabilizationEnabled = isStabilizationEnabled
+        )
+        val probeSession = SessionConfig(useCases = listOf(probePreview, probeVideoCapture))
+        if (!cameraInfo.getSupportedFrameRateRanges(probeSession).contains(targetRange)) {
+            return false
+        }
+        val fpsSession = SessionConfig(
+            useCases = listOf(probePreview, probeVideoCapture),
+            frameRateRange = targetRange
+        )
+        if (!cameraInfo.isSessionConfigSupported(fpsSession)) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+            dynamicRange == DynamicRange.HLG_10_BIT &&
+            targetFps == 60
+        ) {
+            val barePreview = Preview.Builder()
+                .setResolutionSelector(resolutionSelector)
+                .build()
+            val bareVideoCapture = VideoCapture.Builder(Recorder.Builder().build()).build()
+            val featureSet = buildSet {
+                add(GroupableFeature.HDR_HLG10)
+                add(GroupableFeature.FPS_60)
+                if (isStabilizationEnabled) {
+                    add(GroupableFeature.PREVIEW_STABILIZATION)
+                }
+            }
+            val featureSession = SessionConfig(
+                useCases = listOf(barePreview, bareVideoCapture),
+                requiredFeatureGroup = featureSet
+            )
+            if (!cameraInfo.isSessionConfigSupported(featureSession)) {
+                return false
+            }
+        }
+        true
+    } catch (e: Exception) {
+        Log.w("CameraScreen", "Failed to probe ${targetFps}fps support for $dynamicRange", e)
+        false
     }
 }
 

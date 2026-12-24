@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.hardware.camera2.CameraMetadata
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
+import androidx.camera.video.Quality
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -60,19 +61,107 @@ class CameraViewModelTest {
     }
 
     @Test
-    fun `60fps and video HDR are mutually exclusive`() {
+    fun `60fps and video HDR fall back when capabilities are unknown or unsupported`() {
+        // Unknown (null) capabilities preserve conservative mutual exclusion
         viewModel.toggleVideoHdr()
         assertTrue(viewModel.uiState.value.isVideoHdrEnabled)
 
-        // Selecting 60 FPS disables HDR
+        // Selecting 60 FPS disables HDR when HDR+60fps is not confirmed supported
         viewModel.setVideoFps(FpsMode.FPS_60)
         assertEquals(FpsMode.FPS_60, viewModel.uiState.value.videoFps)
         assertFalse(viewModel.uiState.value.isVideoHdrEnabled)
 
-        // Enabling HDR resets 60 FPS to AUTO
+        // Enabling HDR resets 60 FPS to AUTO when HDR+60fps is not confirmed supported
         viewModel.toggleVideoHdr()
         assertTrue(viewModel.uiState.value.isVideoHdrEnabled)
         assertEquals(FpsMode.AUTO, viewModel.uiState.value.videoFps)
+
+        // Explicitly unsupported HDR+60fps with supported SDR 60fps keeps the same fallback
+        viewModel.updateVideoCapabilities(
+            isHdrSupported = true,
+            isSdr60FpsSupported = true,
+            isHdr60FpsSupported = false
+        )
+        viewModel.setVideoFps(FpsMode.FPS_60)
+        assertEquals(FpsMode.FPS_60, viewModel.uiState.value.videoFps)
+        assertFalse(viewModel.uiState.value.isVideoHdrEnabled)
+
+        viewModel.toggleVideoHdr()
+        assertTrue(viewModel.uiState.value.isVideoHdrEnabled)
+        assertEquals(FpsMode.AUTO, viewModel.uiState.value.videoFps)
+    }
+
+    @Test
+    fun `60fps and video HDR coexist when supported and downgrade cleanly on capability change`() {
+        viewModel.updateVideoCapabilities(
+            isHdrSupported = true,
+            isSdr60FpsSupported = true,
+            isHdr60FpsSupported = true
+        )
+
+        viewModel.toggleVideoHdr()
+        viewModel.setVideoFps(FpsMode.FPS_60)
+        assertTrue(viewModel.uiState.value.isVideoHdrEnabled)
+        assertEquals(FpsMode.FPS_60, viewModel.uiState.value.videoFps)
+
+        // Turning HDR off and back on preserves 60 FPS when supported
+        viewModel.toggleVideoHdr()
+        assertFalse(viewModel.uiState.value.isVideoHdrEnabled)
+        assertEquals(FpsMode.FPS_60, viewModel.uiState.value.videoFps)
+        viewModel.toggleVideoHdr()
+        assertTrue(viewModel.uiState.value.isVideoHdrEnabled)
+        assertEquals(FpsMode.FPS_60, viewModel.uiState.value.videoFps)
+
+        // Switching to a resolution/setting without HDR+60fps coerces FPS to AUTO while keeping HDR
+        viewModel.updateVideoCapabilities(
+            isHdrSupported = true,
+            isSdr60FpsSupported = true,
+            isHdr60FpsSupported = false
+        )
+        assertTrue(viewModel.uiState.value.isVideoHdrEnabled)
+        assertEquals(FpsMode.AUTO, viewModel.uiState.value.videoFps)
+    }
+
+    @Test
+    fun `video capability checks handle unsupported HDR and unsupported 60fps`() {
+        // Neither HDR nor 60fps supported
+        viewModel.updateVideoCapabilities(
+            isHdrSupported = false,
+            isSdr60FpsSupported = false,
+            isHdr60FpsSupported = false
+        )
+        viewModel.toggleVideoHdr()
+        assertFalse(viewModel.uiState.value.isVideoHdrEnabled)
+        viewModel.setVideoFps(FpsMode.FPS_60)
+        assertEquals(FpsMode.AUTO, viewModel.uiState.value.videoFps)
+
+        // HDR supported at 30fps only, SDR 60fps also unsupported -> requesting 60fps keeps HDR on
+        viewModel.updateVideoCapabilities(
+            isHdrSupported = true,
+            isSdr60FpsSupported = false,
+            isHdr60FpsSupported = false
+        )
+        viewModel.toggleVideoHdr()
+        assertTrue(viewModel.uiState.value.isVideoHdrEnabled)
+        viewModel.setVideoFps(FpsMode.FPS_60)
+        assertTrue(viewModel.uiState.value.isVideoHdrEnabled)
+        assertEquals(FpsMode.AUTO, viewModel.uiState.value.videoFps)
+
+        // Switching to a lens without HDR resets capability cache; SDR 60fps remains allowed
+        viewModel.toggleLens()
+        assertNull(viewModel.uiState.value.isVideoHdrSupported)
+        assertNull(viewModel.uiState.value.isVideoSdr60FpsSupported)
+        assertNull(viewModel.uiState.value.isVideoHdr60FpsSupported)
+
+        viewModel.updateVideoCapabilities(
+            isHdrSupported = false,
+            isSdr60FpsSupported = true,
+            isHdr60FpsSupported = false
+        )
+        viewModel.setVideoFps(FpsMode.FPS_60)
+        assertEquals(FpsMode.FPS_60, viewModel.uiState.value.videoFps)
+        // Rear lens HDR preference is preserved even while front lens falls back to SDR
+        assertTrue(viewModel.uiState.value.isVideoHdrEnabled)
     }
 
     @Test
@@ -219,6 +308,57 @@ class CameraViewModelTest {
         restartedVm.toggleAutoNightMode()
         assertTrue(restartedVm.uiState.value.isAutoNightModeEnabled)
         assertTrue(CameraViewModel(app).uiState.value.isAutoNightModeEnabled)
+    }
+
+    @Test
+    fun `video mode settings are persisted across app restarts`() {
+        val prefs = InMemorySharedPreferences()
+        val app = object : Application() {
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+        }
+
+        val firstSessionVm = CameraViewModel(app)
+        assertEquals(Quality.FHD, firstSessionVm.uiState.value.videoQuality)
+        assertEquals(FpsMode.AUTO, firstSessionVm.uiState.value.videoFps)
+        assertTrue(firstSessionVm.uiState.value.isVideoStabilizationEnabled)
+        assertFalse(firstSessionVm.uiState.value.isVideoHdrEnabled)
+        assertTrue(firstSessionVm.uiState.value.isAudioEnabled)
+
+        firstSessionVm.updateVideoCapabilities(
+            isHdrSupported = true,
+            isSdr60FpsSupported = true,
+            isHdr60FpsSupported = true
+        )
+        firstSessionVm.setVideoQuality(Quality.UHD)
+        firstSessionVm.toggleVideoHdr()
+        firstSessionVm.setVideoFps(FpsMode.FPS_60)
+        firstSessionVm.toggleVideoStabilization()
+        firstSessionVm.toggleAudioEnabled()
+
+        val restartedVm = CameraViewModel(app)
+        assertEquals(Quality.UHD, restartedVm.uiState.value.videoQuality)
+        assertEquals(FpsMode.FPS_60, restartedVm.uiState.value.videoFps)
+        assertFalse(restartedVm.uiState.value.isVideoStabilizationEnabled)
+        assertTrue(restartedVm.uiState.value.isVideoHdrEnabled)
+        assertFalse(restartedVm.uiState.value.isAudioEnabled)
+
+        // Capability-driven fallback must NOT overwrite the saved 60 FPS preference
+        restartedVm.updateVideoCapabilities(
+            isHdrSupported = true,
+            isSdr60FpsSupported = true,
+            isHdr60FpsSupported = false
+        )
+        assertEquals(FpsMode.AUTO, restartedVm.uiState.value.videoFps)
+        assertEquals(FpsMode.FPS_60, CameraViewModel(app).uiState.value.videoFps)
+
+        // Invalid persisted values safely fall back to defaults
+        prefs.edit()
+            .putString(CameraViewModel.KEY_VIDEO_QUALITY, "UNKNOWN")
+            .putString(CameraViewModel.KEY_VIDEO_FPS, "FPS_999")
+            .apply()
+        val sanitizedVm = CameraViewModel(app)
+        assertEquals(Quality.FHD, sanitizedVm.uiState.value.videoQuality)
+        assertEquals(FpsMode.AUTO, sanitizedVm.uiState.value.videoFps)
     }
 
     @Test

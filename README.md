@@ -28,8 +28,8 @@ ProCameraX is a feature-rich, high-performance Android camera application built 
 - **Live Recording Timer & Pause/Resume**: Displays an animated `MM:SS` recording timer pill and supports pausing and resuming active video recordings.
 - **Microphone Mute Toggle**: Easily toggle audio recording on or off before recording, with automatic permission safeguards.
 - **Video FPS & Quality Selector**: Switch between `SD`, `HD`, `FHD`, and `UHD` resolutions and `AUTO`, `30 FPS`, or `60 FPS` capture rates.
-- **HDR & 60 FPS Mutual Exclusion**: Prevents stream-binding failures by auto-coercing mutually exclusive capabilities.
-- **Video Stabilization & Torch**: Native preview/video stabilization and spotlight control during recording.
+- **Capability-Based HDR & 60 FPS**: Queries device/session support (CameraX `SessionConfig` + `FeatureCombinationQuery` on Android 15+) per lens, resolution, and stabilization setting so `HDR 10-BIT` + `60 FPS` stay enabled whenever supported and fall back cleanly when unsupported.
+- **Video Stabilization, Torch & Persistence**: Native preview/video stabilization, spotlight control during recording, and persisted video preferences (resolution, FPS, HDR, stabilization, and audio mute) across app restarts.
 
 ### 🔍 Space Zoom & Composition Aids
 - **Quick Zoom Toggles & Pinch to Zoom**: Rapidly jump between `0.5x`, `1x`, `2x`, `5x`, `10x`, `30x`, and `100x` magnification with haptic detents.
